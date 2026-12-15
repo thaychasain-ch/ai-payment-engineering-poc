@@ -1,0 +1,11 @@
+{
+  "payment": {"id":"PAY-1002","createdBy":"U003","amount":25000,"currency":"THB","status":"Pending"},
+  "users": [
+    {"id":"U003","roles":["Maker","Approver"]},
+    {"id":"U002","roles":["Approver"]}
+  ],
+  "expectedSequence": [
+    {"actor":"U003","http":403,"status":"Pending","audit":"SelfApprovalDenied"},
+    {"actor":"U002","http":200,"status":"Approved","audit":"Approved"}
+  ]
+}

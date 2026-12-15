@@ -1,0 +1,178 @@
+# Interview example | Payment API | .github/workflows/payment-quality-gate.yml
+# Assumptions: .NET 10, VSTest, xUnit, coverlet.collector in both test projects.
+# Adapt paths and test names below. Include all projects in Payment.sln.
+# Integration tests must provide an isolated test DB (e.g. Testcontainers) and mock data.
+#
+# Outside this YAML: require "Payment quality gate" on main, prohibit self-approval
+# and protect workflow/test policy changes with CODEOWNERS and repository rules.
+# Require one independent reviewer, or two including the domain owner for payment
+# logic via a separate path-aware approval policy. CI does not grant approval.
+# Use a separate trusted release process for staging, UAT, rollback and deployment.
+# Before production adoption, pin actions to reviewed full commit SHAs.
+
+name: Payment CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: payment-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  SOLUTION: Payment.sln
+  UNIT: tests/Payment.UnitTests/Payment.UnitTests.csproj
+  INTEGRATION: tests/Payment.IntegrationTests/Payment.IntegrationTests.csproj
+  API: src/Payment.API/Payment.API.csproj
+  MIN_COVERAGE: '80'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  # Run independently of the .NET build. Scan the checked-out tree, not Git history.
+  secret_scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Block detected secrets
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: secret
+          exit-code: '1'
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      # Stricter than a new-findings-only policy: block all high/critical NuGet
+      # advisories, including transitive packages. Fail on unavailable audit data.
+      - name: Restore and audit dependencies
+        run: |
+          dotnet restore "$SOLUTION" -p:NuGetAudit=true -p:NuGetAuditMode=all \
+            -p:NuGetAuditLevel=high -warnaserror
+
+      # Built-in Roslyn analyzers. If SonarQube is used, also require its
+      # separate quality-gate check. No Sonar token is exposed to pull requests.
+      - name: Build and run static analysis
+        run: |
+          dotnet build "$SOLUTION" -c Release --no-restore -warnaserror \
+            -p:EnableNETAnalyzers=true -p:RunAnalyzersDuringBuild=true
+
+      - name: Run unit tests
+        run: |
+          dotnet test "$UNIT" -c Release --no-build --collect:"XPlat Code Coverage" \
+            --results-directory results/unit --logger "trx;LogFileName=unit.trx"
+
+      - name: Run payment integration tests
+        run: |
+          dotnet test "$INTEGRATION" -c Release --no-build --collect:"XPlat Code Coverage" \
+            --results-directory results/integration --logger "trx;LogFileName=integration.trx"
+
+      - name: Require passing tests and both approval scenarios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          required = {"CreatorCannotApproveOwnPayment", "OtherApproverCanApprove"}
+          for suite in ("unit", "integration"):
+              report = Path("results") / suite / (suite + ".trx")
+              rows = ET.parse(report).findall(".//{*}UnitTestResult")
+              if not rows or any(r.get("outcome") != "Passed" for r in rows):
+                  raise SystemExit(f"{suite}: missing, skipped or failed tests")
+              if suite == "integration":
+                  names = {r.get("testName", "").split(".")[-1] for r in rows}
+                  if required - names:
+                      raise SystemExit(f"Missing payment tests: {sorted(required - names)}")
+              print(f"{suite}: {len(rows)} passed")
+          PY
+
+      # Compare executable lines on PRs only. Use local source paths in Coverlet.
+      # For a production repository, pin diff-cover via a reviewed lock file.
+      - name: Require 80 percent changed-line coverage on PRs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/coverage-tools"
+          "$RUNNER_TEMP/coverage-tools/bin/pip" install --quiet diff-cover
+          shopt -s globstar nullglob
+          reports=(results/**/coverage.cobertura.xml)
+          if (( ${#reports[@]} < 2 )); then
+            echo "::error::Expected both unit and integration coverage reports"
+            exit 1
+          fi
+          "$RUNNER_TEMP/coverage-tools/bin/diff-cover" "${reports[@]}" \
+            --compare-branch="$BASE_SHA" --fail-under="$MIN_COVERAGE" \
+            --format json:results/diff.json
+          python3 - <<'PY'
+          import json, os, subprocess
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=AM", os.environ["BASE_SHA"],
+               "HEAD", "--", "src/"], text=True).splitlines()
+          if any(f.endswith(".cs") for f in changed):
+              with open("results/diff.json") as f:
+                  if not json.load(f).get("total_num_lines", 0):
+                      raise SystemExit("No changed C# lines measured. Check report paths or review non-executable edits.")
+          PY
+
+      - name: Save test evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: payment-test-evidence
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  gate:
+    name: Payment quality gate
+    needs: [verify, secret_scan]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject failed, skipped or cancelled checks
+        env:
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          SCAN_RESULT: ${{ needs.secret_scan.result }}
+        run: |
+          echo "Build and tests = $VERIFY_RESULT | Secret scan = $SCAN_RESULT"
+          [[ "$VERIFY_RESULT" == success && "$SCAN_RESULT" == success ]]
+
+  # Package only the validated main revision. No deployment or production credentials.
+  package:
+    needs: gate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet publish "$API" -c Release -o publish
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payment-api-${{ github.sha }}
+          path: publish/
+          if-no-files-found: error

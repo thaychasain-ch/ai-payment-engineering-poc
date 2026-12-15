@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+**/bin/
+**/obj/
+**/TestResults/
+*.user
+*.pfx
+*.key
+.claude/settings.local.json
+.DS_Store
